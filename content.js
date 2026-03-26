@@ -155,6 +155,7 @@ const MAPA_CATEGORIAS = [
   { categoria: "Alimentos > Massas", termos: ["massa", "penne", "fusilli", "talharim", "linguine", "aletria"] },
   { categoria: "Alimentos > Biscoitos e Snacks", termos: ["biscoito", "salgadinho", "recheado"] },
   { categoria: "Alimentos > Laticínios", termos: ["queijo", "mussarela", "ricota", "iogurte", "leite", "margarina"] },
+  { categoria: "Bebidas > Energéticos", termos: ["energetico", "energético", "red bull", "monster", "fusion"] },
   { categoria: "Bebidas", termos: ["refrigerante", "cerveja", "vinho"] },
   { categoria: "Limpeza", termos: ["detergente", "desinfetante", "amaciante", "alvejante", "cloro"] },
   { categoria: "Higiene", termos: ["sabonete", "shampoo", "condicionador", "desodorante", "fralda"] },
@@ -478,7 +479,49 @@ function extrairTermoPrincipal(tituloNormalizado) {
   return palavras[0] || "";
 }
 
+function extrairPrimeirasTresPalavras(textoBase) {
+  if (!textoBase) return "";
+
+  const palavras = textoBase
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .split(/\s+/)
+    .filter(Boolean)
+    .filter((p) => p.length > 1);
+
+  return palavras.slice(0, 3).join(" ");
+}
+
+function extrairCategoriaBreadcrumbJsonLd(docProduto) {
+  const scripts = Array.from(docProduto.querySelectorAll('script[type="application/ld+json"]'));
+
+  for (const script of scripts) {
+    try {
+      const json = JSON.parse(script.textContent || "null");
+      const blocos = Array.isArray(json) ? json : [json];
+
+      for (const bloco of blocos) {
+        if (!bloco || bloco["@type"] !== "BreadcrumbList" || !Array.isArray(bloco.itemListElement)) continue;
+
+        const partes = bloco.itemListElement
+          .map((item) => item?.name?.trim())
+          .filter(Boolean)
+          .filter((nome) => !["home", "início", "inicio"].includes(nome.toLowerCase()));
+
+        if (partes.length) return partes.join(" > ");
+      }
+    } catch (_) {
+      // ignora script json inválido
+    }
+  }
+
+  return "";
+}
+
 function extrairCategoriaDeBreadcrumb(docProduto) {
+  const categoriaJsonLd = extrairCategoriaBreadcrumbJsonLd(docProduto);
+  if (categoriaJsonLd) return categoriaJsonLd;
+
   const containerBreadcrumb = docProduto.querySelector(CONFIG_FONTE_CATEGORIA.seletorCategoriaNoProduto || "");
   const origemItens = containerBreadcrumb || docProduto;
 
@@ -510,12 +553,16 @@ function gerarTermosBuscaProgressivos(tituloNormalizado) {
 }
 
 function extrairLinksProdutosBusca(docBusca, urlBusca) {
-  const candidatos = Array.from(docBusca.querySelectorAll(CONFIG_FONTE_CATEGORIA.seletorPrimeiroProduto))
+  const candidatos = Array.from(
+    docBusca.querySelectorAll(`${CONFIG_FONTE_CATEGORIA.seletorPrimeiroProduto}, a[href*="/p"]`)
+  )
     .map((el) => el.getAttribute("href"))
     .filter(Boolean)
-    .map((href) => new URL(href, urlBusca).toString());
+    .map((href) => new URL(href, urlBusca).toString())
+    .filter((href) => href.includes("carone.com.br"))
+    .filter((href) => href.includes("/p"));
 
-  return [...new Set(candidatos)];
+  return [...new Set(candidatos)].slice(0, 5);
 }
 
 function escolherCategoriaPorMaioria(categorias) {
@@ -546,7 +593,7 @@ function ajustarLimiteComparacaoImpar(limite) {
 }
 
 async function buscarCategoriaEmProduto(urlProduto, signal) {
-  const respProduto = await fetch(urlProduto, { signal, credentials: "include" });
+  const respProduto = await fetch(urlProduto, { signal, credentials: "omit" });
   if (!respProduto.ok) return "Não classificado";
 
   const htmlProduto = await respProduto.text();
@@ -566,9 +613,8 @@ async function buscarCategoriaEmProduto(urlProduto, signal) {
 async function buscarCategoriaPorSiteSemelhante(tituloNormalizado) {
   if (!CONFIG_FONTE_CATEGORIA.urlBuscaSite) return "Não classificado";
 
-  const termoPrincipal = extrairTermoPrincipal(tituloNormalizado);
-  const termosBusca = gerarTermosBuscaProgressivos(tituloNormalizado);
-  if (!termoPrincipal && !termosBusca.length) return "Não classificado";
+  const termoBusca = extrairPrimeirasTresPalavras(tituloNormalizado);
+  if (!termoBusca) return "Não classificado";
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), CONFIG_FONTE_CATEGORIA.timeoutMs);
@@ -580,16 +626,12 @@ async function buscarCategoriaPorSiteSemelhante(tituloNormalizado) {
       console.info("CEP padrão configurado para busca de categoria:", CONFIG_FONTE_CATEGORIA.cepPadrao);
     }
 
-    const urlsProdutos = [];
     const limiteComparacao = ajustarLimiteComparacaoImpar(CONFIG_FONTE_CATEGORIA.limiteComparacaoImpar);
+    const urlsProdutos = [];
+    const urlBusca = `${CONFIG_FONTE_CATEGORIA.urlBuscaSite}${encodeURIComponent(termoBusca)}`;
+    const respBusca = await fetch(urlBusca, { signal: controller.signal, credentials: "omit" });
 
-    for (const termo of termosBusca) {
-      if (urlsProdutos.length >= limiteComparacao) break;
-
-      const urlBusca = `${CONFIG_FONTE_CATEGORIA.urlBuscaSite}${encodeURIComponent(termo)}`;
-      const respBusca = await fetch(urlBusca, { signal: controller.signal, credentials: "include" });
-      if (!respBusca.ok) continue;
-
+    if (respBusca.ok) {
       const htmlBusca = await respBusca.text();
       const docBusca = new DOMParser().parseFromString(htmlBusca, "text/html");
       const links = extrairLinksProdutosBusca(docBusca, urlBusca);
@@ -779,7 +821,11 @@ async function executarMotor() {
     const campoPalavra = doc.getElementById("palavraChaveECommerce");
     const campoCategoria =
       doc.getElementById("categoriaECommerce") ||
-      doc.querySelector('[name="categoriaECommerce"]');
+      doc.querySelector('[name="categoriaECommerce"]') ||
+      doc.getElementById("categoriaEcomm") ||
+      doc.querySelector('[name="categoriaEcomm"]') ||
+      doc.getElementById("produtoCategoriaEcommerce") ||
+      doc.querySelector('[name="produtoCategoriaEcommerce"]');
     const { departamento, secao, grupo } = decomporCategoria(categoria);
 
     if (!campoEcommerce || !campoPalavra) {
@@ -799,8 +845,13 @@ async function executarMotor() {
     }
 
     preencherCampoCategoriaDetalhado(doc, frameWin, "produtoDeptEcomm", "hidden_produtoDeptEcomm", departamento);
+    preencherCampoCategoriaDetalhado(doc, frameWin, "produtoDeptEcommerce", "hidden_produtoDeptEcommerce", departamento);
+
     preencherCampoCategoriaDetalhado(doc, frameWin, "produtoSecaoEcommerce", "hidden_produtoSecaoEcommerce", secao);
+    preencherCampoCategoriaDetalhado(doc, frameWin, "produtoSecaoEcomm", "hidden_produtoSecaoEcomm", secao);
+
     preencherCampoCategoriaDetalhado(doc, frameWin, "produtoGrupoEcommerce", "hidden_produtoGrupoEcommerce", grupo);
+    preencherCampoCategoriaDetalhado(doc, frameWin, "produtoGrupoEcomm", "hidden_produtoGrupoEcomm", grupo);
 
     alert(`NORMALIZAÇÃO CONCLUÍDA 🚀\nCategoria sugerida: ${categoria}`);
   } catch (e) {
